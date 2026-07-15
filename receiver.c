@@ -1,7 +1,7 @@
-/* FRACTIONAL DUPLICATION RECEIVER — Jitter buffer
+/* REED-SOLOMON RECEIVER
  *
- * Wire format from sender: [4B seq BE][160B payload] = 164 bytes
- * Output to player:        [4B seq BE][160B payload] = 164 bytes
+ * Wire format from sender: [2B tag][8B shard] = 10 bytes
+ * Tag = (seq_mod_2048 << 5) | shard_idx
  */
 #include <arpa/inet.h>
 #include <poll.h>
@@ -12,20 +12,200 @@
 #include <time.h>
 #include <unistd.h>
 
+
+#include <stdint.h>
+
+// --- GF256 Math ---
+static const unsigned char gf_exp[512] = {
+    0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1d, 0x3a, 0x74, 0xe8, 0xcd, 0x87, 0x13, 0x26,
+    0x4c, 0x98, 0x2d, 0x5a, 0xb4, 0x75, 0xea, 0xc9, 0x8f, 0x03, 0x06, 0x0c, 0x18, 0x30, 0x60, 0xc0,
+    0x9d, 0x27, 0x4e, 0x9c, 0x25, 0x4a, 0x94, 0x35, 0x6a, 0xd4, 0xb5, 0x77, 0xee, 0xc1, 0x9f, 0x23,
+    0x46, 0x8c, 0x05, 0x0a, 0x14, 0x28, 0x50, 0xa0, 0x5d, 0xba, 0x69, 0xd2, 0xb9, 0x6f, 0xde, 0xa1,
+    0x5f, 0xbe, 0x61, 0xc2, 0x99, 0x2f, 0x5e, 0xbc, 0x65, 0xca, 0x89, 0x0f, 0x1e, 0x3c, 0x78, 0xf0,
+    0xfd, 0xe7, 0xd3, 0xbb, 0x6b, 0xd6, 0xb1, 0x7f, 0xfe, 0xe1, 0xdf, 0xa3, 0x5b, 0xb6, 0x71, 0xe2,
+    0xd9, 0xaf, 0x43, 0x86, 0x11, 0x22, 0x44, 0x88, 0x0d, 0x1a, 0x34, 0x68, 0xd0, 0xbd, 0x67, 0xce,
+    0x81, 0x1f, 0x3e, 0x7c, 0xf8, 0xed, 0xc7, 0x93, 0x3b, 0x76, 0xec, 0xc5, 0x97, 0x33, 0x66, 0xcc,
+    0x85, 0x17, 0x2e, 0x5c, 0xb8, 0x6d, 0xda, 0xa9, 0x4f, 0x9e, 0x21, 0x42, 0x84, 0x15, 0x2a, 0x54,
+    0xa8, 0x4d, 0x9a, 0x29, 0x52, 0xa4, 0x55, 0xaa, 0x49, 0x92, 0x39, 0x72, 0xe4, 0xd5, 0xb7, 0x73,
+    0xe6, 0xd1, 0xbf, 0x63, 0xc6, 0x91, 0x3f, 0x7e, 0xfc, 0xe5, 0xd7, 0xb3, 0x7b, 0xf6, 0xf1, 0xff,
+    0xe3, 0xdb, 0xab, 0x4b, 0x96, 0x31, 0x62, 0xc4, 0x95, 0x37, 0x6e, 0xdc, 0xa5, 0x57, 0xae, 0x41,
+    0x82, 0x19, 0x32, 0x64, 0xc8, 0x8d, 0x07, 0x0e, 0x1c, 0x38, 0x70, 0xe0, 0xdd, 0xa7, 0x53, 0xa6,
+    0x51, 0xa2, 0x59, 0xb2, 0x79, 0xf2, 0xf9, 0xef, 0xc3, 0x9b, 0x2b, 0x56, 0xac, 0x45, 0x8a, 0x09,
+    0x12, 0x24, 0x48, 0x90, 0x3d, 0x7a, 0xf4, 0xf5, 0xf7, 0xf3, 0xfb, 0xeb, 0xcb, 0x8b, 0x0b, 0x16,
+    0x2c, 0x58, 0xb0, 0x7d, 0xfa, 0xe9, 0xcf, 0x83, 0x1b, 0x36, 0x6c, 0xd8, 0xad, 0x47, 0x8e, 0x01,
+    0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1d, 0x3a, 0x74, 0xe8, 0xcd, 0x87, 0x13, 0x26, 0x4c,
+    0x98, 0x2d, 0x5a, 0xb4, 0x75, 0xea, 0xc9, 0x8f, 0x03, 0x06, 0x0c, 0x18, 0x30, 0x60, 0xc0, 0x9d,
+    0x27, 0x4e, 0x9c, 0x25, 0x4a, 0x94, 0x35, 0x6a, 0xd4, 0xb5, 0x77, 0xee, 0xc1, 0x9f, 0x23, 0x46,
+    0x8c, 0x05, 0x0a, 0x14, 0x28, 0x50, 0xa0, 0x5d, 0xba, 0x69, 0xd2, 0xb9, 0x6f, 0xde, 0xa1, 0x5f,
+    0xbe, 0x61, 0xc2, 0x99, 0x2f, 0x5e, 0xbc, 0x65, 0xca, 0x89, 0x0f, 0x1e, 0x3c, 0x78, 0xf0, 0xfd,
+    0xe7, 0xd3, 0xbb, 0x6b, 0xd6, 0xb1, 0x7f, 0xfe, 0xe1, 0xdf, 0xa3, 0x5b, 0xb6, 0x71, 0xe2, 0xd9,
+    0xaf, 0x43, 0x86, 0x11, 0x22, 0x44, 0x88, 0x0d, 0x1a, 0x34, 0x68, 0xd0, 0xbd, 0x67, 0xce, 0x81,
+    0x1f, 0x3e, 0x7c, 0xf8, 0xed, 0xc7, 0x93, 0x3b, 0x76, 0xec, 0xc5, 0x97, 0x33, 0x66, 0xcc, 0x85,
+    0x17, 0x2e, 0x5c, 0xb8, 0x6d, 0xda, 0xa9, 0x4f, 0x9e, 0x21, 0x42, 0x84, 0x15, 0x2a, 0x54, 0xa8,
+    0x4d, 0x9a, 0x29, 0x52, 0xa4, 0x55, 0xaa, 0x49, 0x92, 0x39, 0x72, 0xe4, 0xd5, 0xb7, 0x73, 0xe6,
+    0xd1, 0xbf, 0x63, 0xc6, 0x91, 0x3f, 0x7e, 0xfc, 0xe5, 0xd7, 0xb3, 0x7b, 0xf6, 0xf1, 0xff, 0xe3,
+    0xdb, 0xab, 0x4b, 0x96, 0x31, 0x62, 0xc4, 0x95, 0x37, 0x6e, 0xdc, 0xa5, 0x57, 0xae, 0x41, 0x82,
+    0x19, 0x32, 0x64, 0xc8, 0x8d, 0x07, 0x0e, 0x1c, 0x38, 0x70, 0xe0, 0xdd, 0xa7, 0x53, 0xa6, 0x51,
+    0xa2, 0x59, 0xb2, 0x79, 0xf2, 0xf9, 0xef, 0xc3, 0x9b, 0x2b, 0x56, 0xac, 0x45, 0x8a, 0x09, 0x12,
+    0x24, 0x48, 0x90, 0x3d, 0x7a, 0xf4, 0xf5, 0xf7, 0xf3, 0xfb, 0xeb, 0xcb, 0x8b, 0x0b, 0x16, 0x2c,
+    0x58, 0xb0, 0x7d, 0xfa, 0xe9, 0xcf, 0x83, 0x1b, 0x36, 0x6c, 0xd8, 0xad, 0x47, 0x8e, 0x00, 0x00,
+};
+static const unsigned char gf_log[256] = {
+    0x00, 0x00, 0x01, 0x19, 0x02, 0x32, 0x1a, 0xc6, 0x03, 0xdf, 0x33, 0xee, 0x1b, 0x68, 0xc7, 0x4b,
+    0x04, 0x64, 0xe0, 0x0e, 0x34, 0x8d, 0xef, 0x81, 0x1c, 0xc1, 0x69, 0xf8, 0xc8, 0x08, 0x4c, 0x71,
+    0x05, 0x8a, 0x65, 0x2f, 0xe1, 0x24, 0x0f, 0x21, 0x35, 0x93, 0x8e, 0xda, 0xf0, 0x12, 0x82, 0x45,
+    0x1d, 0xb5, 0xc2, 0x7d, 0x6a, 0x27, 0xf9, 0xb9, 0xc9, 0x9a, 0x09, 0x78, 0x4d, 0xe4, 0x72, 0xa6,
+    0x06, 0xbf, 0x8b, 0x62, 0x66, 0xdd, 0x30, 0xfd, 0xe2, 0x98, 0x25, 0xb3, 0x10, 0x91, 0x22, 0x88,
+    0x36, 0xd0, 0x94, 0xce, 0x8f, 0x96, 0xdb, 0xbd, 0xf1, 0xd2, 0x13, 0x5c, 0x83, 0x38, 0x46, 0x40,
+    0x1e, 0x42, 0xb6, 0xa3, 0xc3, 0x48, 0x7e, 0x6e, 0x6b, 0x3a, 0x28, 0x54, 0xfa, 0x85, 0xba, 0x3d,
+    0xca, 0x5e, 0x9b, 0x9f, 0x0a, 0x15, 0x79, 0x2b, 0x4e, 0xd4, 0xe5, 0xac, 0x73, 0xf3, 0xa7, 0x57,
+    0x07, 0x70, 0xc0, 0xf7, 0x8c, 0x80, 0x63, 0x0d, 0x67, 0x4a, 0xde, 0xed, 0x31, 0xc5, 0xfe, 0x18,
+    0xe3, 0xa5, 0x99, 0x77, 0x26, 0xb8, 0xb4, 0x7c, 0x11, 0x44, 0x92, 0xd9, 0x23, 0x20, 0x89, 0x2e,
+    0x37, 0x3f, 0xd1, 0x5b, 0x95, 0xbc, 0xcf, 0xcd, 0x90, 0x87, 0x97, 0xb2, 0xdc, 0xfc, 0xbe, 0x61,
+    0xf2, 0x56, 0xd3, 0xab, 0x14, 0x2a, 0x5d, 0x9e, 0x84, 0x3c, 0x39, 0x53, 0x47, 0x6d, 0x41, 0xa2,
+    0x1f, 0x2d, 0x43, 0xd8, 0xb7, 0x7b, 0xa4, 0x76, 0xc4, 0x17, 0x49, 0xec, 0x7f, 0x0c, 0x6f, 0xf6,
+    0x6c, 0xa1, 0x3b, 0x52, 0x29, 0x9d, 0x55, 0xaa, 0xfb, 0x60, 0x86, 0xb1, 0xbb, 0xcc, 0x3e, 0x5a,
+    0xcb, 0x59, 0x5f, 0xb0, 0x9c, 0xa9, 0xa0, 0x51, 0x0b, 0xf5, 0x16, 0xeb, 0x7a, 0x75, 0x2c, 0xd7,
+    0x4f, 0xae, 0xd5, 0xe9, 0xe6, 0xe7, 0xad, 0xe8, 0x74, 0xd6, 0xf4, 0xea, 0xa8, 0x50, 0x58, 0xaf,
+};
+
+
+static inline uint8_t gf_add(uint8_t a, uint8_t b) {
+    return a ^ b;
+}
+
+
+void gf_init(void) {
+    // Tables are hardcoded in gf256_tables.h
+}
+
+uint8_t gf_mul(uint8_t a, uint8_t b) {
+    if (a == 0 || b == 0) return 0;
+    return gf_exp[gf_log[a] + gf_log[b]];
+}
+
+uint8_t gf_div(uint8_t a, uint8_t b) {
+    if (a == 0) return 0;
+    if (b == 0) return 0; // Should not happen, division by zero
+    int diff = (int)gf_log[a] - (int)gf_log[b];
+    if (diff < 0) diff += 255;
+    return gf_exp[diff];
+}
+
+uint8_t gf_inv(uint8_t a) {
+    if (a == 0) return 0;
+    return gf_exp[255 - gf_log[a]];
+}
+
+
+// --- Matrix Math ---
+#include <string.h>
+
+void matrix_mul(const uint8_t *A, const uint8_t *B, uint8_t *C, int rows_A, int cols_A, int cols_B) {
+    for (int r = 0; r < rows_A; r++) {
+        for (int c = 0; c < cols_B; c++) {
+            uint8_t sum = 0;
+            for (int k = 0; k < cols_A; k++) {
+                sum = gf_add(sum, gf_mul(A[r * cols_A + k], B[k * cols_B + c]));
+            }
+            C[r * cols_B + c] = sum;
+        }
+    }
+}
+
+int matrix_invert(uint8_t *mat, int n) {
+    // mat is an N x N matrix.
+    // We will augment it with an identity matrix of size N x N,
+    // forming an N x 2N matrix.
+    uint8_t m[n][n * 2];
+    for (int r = 0; r < n; r++) {
+        for (int c = 0; c < n; c++) {
+            m[r][c] = mat[r * n + c];
+            m[r][c + n] = (r == c) ? 1 : 0;
+        }
+    }
+
+    // Gauss-Jordan elimination
+    for (int p = 0; p < n; p++) {
+        // Find pivot
+        int pivot = p;
+        while (pivot < n && m[pivot][p] == 0) {
+            pivot++;
+        }
+        if (pivot == n) {
+            return -1; // Singular matrix
+        }
+
+        // Swap row p and pivot
+        if (pivot != p) {
+            for (int c = 0; c < 2 * n; c++) {
+                uint8_t tmp = m[p][c];
+                m[p][c] = m[pivot][c];
+                m[pivot][c] = tmp;
+            }
+        }
+
+        // Multiply row p by 1 / m[p][p]
+        uint8_t inv = gf_inv(m[p][p]);
+        for (int c = p; c < 2 * n; c++) {
+            m[p][c] = gf_mul(m[p][c], inv);
+        }
+
+        // Eliminate column p from all other rows
+        for (int r = 0; r < n; r++) {
+            if (r != p) {
+                uint8_t factor = m[r][p];
+                if (factor != 0) {
+                    for (int c = p; c < 2 * n; c++) {
+                        m[r][c] = gf_add(m[r][c], gf_mul(m[p][c], factor));
+                    }
+                }
+            }
+        }
+    }
+
+    // Copy the inverted matrix back
+    for (int r = 0; r < n; r++) {
+        for (int c = 0; c < n; c++) {
+            mat[r * n + c] = m[r][c + n];
+        }
+    }
+    return 0;
+}
+
+void matrix_build_vandermonde(uint8_t *V, int rows, int cols) {
+    for (int r = 0; r < rows; r++) {
+        uint8_t val = 1;
+        uint8_t a = r + 1; // avoid evaluation at 0 so columns are linearly independent
+        for (int c = 0; c < cols; c++) {
+            V[r * cols + c] = val;
+            val = gf_mul(val, a);
+        }
+    }
+}
+
+
+
 #define PAYLOAD_BYTES 160
 #define HARNESS_PKT   164
+#define WIRE_PKT      10
+#define SHARDS_TOTAL  32
+#define SHARDS_NEEDED 20
+#define SHARD_SIZE    8
 #define MAX_FRAMES    4096
-/* Send frame this many seconds BEFORE its playout deadline.
- * This compensates for OS scheduling jitter and sendto latency. */
-#define EARLY_SEND_S  0.005
 
 typedef struct {
     int received;
     int played;
+    int shard_count;
+    int decoded;
+    uint8_t shards[SHARDS_TOTAL][SHARD_SIZE];
+    uint8_t shard_present[SHARDS_TOTAL];
     unsigned char payload[PAYLOAD_BYTES];
 } FrameSlot;
 
 static FrameSlot frames[MAX_FRAMES];
+static uint8_t V[SHARDS_TOTAL * SHARDS_NEEDED];
 
 static double get_time(void) {
     struct timespec ts;
@@ -33,7 +213,6 @@ static double get_time(void) {
     return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
-/* Send a frame to the harness player immediately */
 static void play_frame(int out_fd, struct sockaddr_in *player,
                        unsigned char *send_buf, int seq) {
     uint32_t seq_net = htonl(seq);
@@ -44,7 +223,38 @@ static void play_frame(int out_fd, struct sockaddr_in *player,
     frames[seq].played = 1;
 }
 
+static void decode_frame(int seq) {
+    if (frames[seq].decoded) return;
+
+    uint8_t sub_V[SHARDS_NEEDED * SHARDS_NEEDED];
+    uint8_t S[SHARDS_NEEDED * SHARD_SIZE];
+
+    int row = 0;
+    for (int i = 0; i < SHARDS_TOTAL; i++) {
+        if (frames[seq].shard_present[i]) {
+            memcpy(sub_V + row * SHARDS_NEEDED, V + i * SHARDS_NEEDED, SHARDS_NEEDED);
+            memcpy(S + row * SHARD_SIZE, frames[seq].shards[i], SHARD_SIZE);
+            row++;
+            if (row == SHARDS_NEEDED) break;
+        }
+    }
+
+    if (matrix_invert(sub_V, SHARDS_NEEDED) != 0) {
+        return;
+    }
+
+    uint8_t D[SHARDS_NEEDED * SHARD_SIZE];
+    matrix_mul(sub_V, S, D, SHARDS_NEEDED, SHARDS_NEEDED, SHARD_SIZE);
+
+    memcpy(frames[seq].payload, D, PAYLOAD_BYTES);
+    frames[seq].received = 1;
+    frames[seq].decoded = 1;
+}
+
 int main(void) {
+    gf_init();
+    matrix_build_vandermonde(V, SHARDS_TOTAL, SHARDS_NEEDED);
+
     const char *t0_str = getenv("T0");
     const char *dur_str = getenv("DURATION_S");
     const char *delay_str = getenv("DELAY_MS");
@@ -78,7 +288,7 @@ int main(void) {
 
     unsigned char recv_buf[2048];
     unsigned char send_buf[HARNESS_PKT];
-    int next_play = 0;
+    int base_seq = 0;
 
     struct pollfd pfd;
     pfd.fd = in_fd;
@@ -86,86 +296,45 @@ int main(void) {
 
     double end_time = t0 + delay_ms / 1000.0 + (n_frames - 1) * 0.020 + 1.0;
 
-    /* Wait until slightly before first playout time */
-    double first_play = t0 + delay_ms / 1000.0 - EARLY_SEND_S;
-    while (get_time() < first_play) {
-        /* Keep receiving packets while waiting */
-        int ret = poll(&pfd, 1, 1);
-        if (ret > 0 && (pfd.revents & POLLIN)) {
-            for (;;) {
-                ssize_t n = recvfrom(in_fd, recv_buf, sizeof recv_buf,
-                                     MSG_DONTWAIT, NULL, NULL);
-                if (n < HARNESS_PKT) break;
-
-                uint32_t seq_net;
-                memcpy(&seq_net, recv_buf, 4);
-                uint32_t seq = ntohl(seq_net);
-                unsigned char *payload = recv_buf + 4;
-
-                if (seq < (uint32_t)n_frames && !frames[seq].received) {
-                    memcpy(frames[seq].payload, payload, PAYLOAD_BYTES);
-                    frames[seq].received = 1;
-                }
-            }
-        }
-    }
-
     while (get_time() < end_time) {
-        double now = get_time();
-        int timeout_ms = 1;
-
-        if (next_play < n_frames) {
-            /* Target: send EARLY_SEND_S before the actual deadline */
-            double target_play = t0 + delay_ms / 1000.0 + next_play * 0.020 - EARLY_SEND_S;
-            double wait = target_play - now;
-            if (wait > 0) {
-                timeout_ms = (int)(wait * 1000);
-                if (timeout_ms < 1) timeout_ms = 1;
-                if (timeout_ms > 2) timeout_ms = 2;
-            } else {
-                timeout_ms = 0;
-            }
-        }
-
-        int ret = poll(&pfd, 1, timeout_ms);
+        int ret = poll(&pfd, 1, 10);
         if (ret > 0 && (pfd.revents & POLLIN)) {
             for (;;) {
-                ssize_t n = recvfrom(in_fd, recv_buf, sizeof recv_buf,
-                                     MSG_DONTWAIT, NULL, NULL);
-                if (n < HARNESS_PKT) break;
+                ssize_t n = recvfrom(in_fd, recv_buf, sizeof recv_buf, MSG_DONTWAIT, NULL, NULL);
+                if (n < WIRE_PKT) break;
 
-                uint32_t seq_net;
-                memcpy(&seq_net, recv_buf, 4);
-                uint32_t seq = ntohl(seq_net);
-                unsigned char *payload = recv_buf + 4;
+                uint16_t tag_net;
+                memcpy(&tag_net, recv_buf, 2);
+                uint16_t tag = ntohs(tag_net);
 
-                if (seq < (uint32_t)n_frames && !frames[seq].received) {
-                    memcpy(frames[seq].payload, payload, PAYLOAD_BYTES);
-                    frames[seq].received = 1;
-                }
+                int seq_mod = tag >> 5;
+                int shard_idx = tag & 0x1F;
 
-                /* If this frame was received AFTER its playout time passed
-                 * but BEFORE the deadline, send it immediately */
-                if (seq < (uint32_t)n_frames && frames[seq].received &&
-                    !frames[seq].played && (int)seq >= next_play) {
-                    double deadline = t0 + delay_ms / 1000.0 + seq * 0.020;
-                    if (get_time() < deadline) {
-                        play_frame(out_fd, &player, send_buf, seq);
+                int seq = base_seq - (base_seq % 2048) + seq_mod;
+                if (seq < base_seq - 1024) seq += 2048;
+                else if (seq > base_seq + 1024) seq -= 2048;
+
+                if (seq > base_seq) base_seq = seq;
+
+                if (seq >= 0 && seq < n_frames && !frames[seq].decoded) {
+                    if (!frames[seq].shard_present[shard_idx]) {
+                        frames[seq].shard_present[shard_idx] = 1;
+                        memcpy(frames[seq].shards[shard_idx], recv_buf + 2, SHARD_SIZE);
+                        frames[seq].shard_count++;
+
+                        if (frames[seq].shard_count == SHARDS_NEEDED) {
+                            decode_frame(seq);
+                            
+                            if (frames[seq].decoded && !frames[seq].played) {
+                                double deadline = t0 + delay_ms / 1000.0 + seq * 0.020;
+                                if (get_time() < deadline) {
+                                    play_frame(out_fd, &player, send_buf, seq);
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
-
-        /* Scheduled playout: send frames whose target time has arrived */
-        now = get_time();
-        while (next_play < n_frames) {
-            double target_play = t0 + delay_ms / 1000.0 + next_play * 0.020 - EARLY_SEND_S;
-            if (now < target_play) break;
-
-            if (frames[next_play].received && !frames[next_play].played) {
-                play_frame(out_fd, &player, send_buf, next_play);
-            }
-            next_play++;
         }
     }
 

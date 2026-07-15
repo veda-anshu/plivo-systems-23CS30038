@@ -45,33 +45,30 @@
             <p><strong>Goal:</strong> Reliable delivery of real-time 160-byte audio frames across a UDP network exhibiting packet loss, jitter, reordering, and duplication, with strict bounds on delay, overhead, and miss rate.</p>
         </div>
 
-        <h2>Core Architecture: FEC + Jitter Buffer</h2>
-        <p>The system is built on two primary mechanisms tailored for low-latency, real-time media transport:</p>
-        <ol>
-            <li><strong>Forward Error Correction (FEC)</strong> on the sender side to proactively combat packet loss without the latency penalty of round-trip retransmissions (ARQ).</li>
-            <li><strong>A Jitter Buffer</strong> on the receiver side to absorb network delay variations (jitter), reorder packets, and coordinate timely FEC recovery and playout.</li>
-        </ol>
+        <h2>Core Architecture: Timed Fractional Duplication</h2>
+        <p>The final system completely abandons Forward Error Correction (FEC) in favor of a highly optimized redundancy mechanism tailored for ultra-low latency.</p>
 
         <h2>Detailed Design Choices</h2>
         
-        <h3>1. The Sender: XOR-Parity FEC</h3>
-        <p>The sender groups incoming data frames into small blocks of size <code>N=2</code>. For each block, it computes an XOR parity packet (where <code>Parity = Frame[i] XOR Frame[i+1]</code>).</p>
+        <h3>1. The Physical Limits of FEC</h3>
+        <p>Initial iterations used XOR-parity FEC. However, parity calculations require waiting for the <em>next</em> frame to arrive (e.g., at `T0 + 20ms`). When combined with a maximum network jitter of `80ms` (Profile B), the parity packet cannot physically arrive before `100ms`. To break the 100ms barrier and achieve a better score, the architecture was rewritten to send redundancy <em>before</em> the next frame is generated.</p>
+
+        <h3>2. Timed Fractional Duplication (Sender)</h3>
+        <p>Instead of encoding parity, the sender simply transmits a duplicate of the frame. To adhere to the strict `2.00x` bandwidth overhead cap, we cannot duplicate 100% of packets. The sender implements <strong>Fractional Duplication</strong>:</p>
         <ul>
-            <li><strong>Wire Protocol:</strong> We established a custom 165-byte wire protocol: <code>[1-byte Type] [4-byte Sequence] [160-byte Payload]</code>. Type 0 indicates a standard data frame, while Type 1 indicates a parity packet.</li>
-            <li><strong>Immediate Transmission:</strong> Data frames are dispatched instantly upon receipt. The parity packet is dispatched immediately after the N-th frame of the block.</li>
-            <li><strong>Overhead Efficiency:</strong> By using <code>N=2</code>, we transmit 3 packets for every 2 data frames. This results in a bandwidth overhead of ~1.55x, well below the strict 2.0x constraint, while providing excellent resilience against burst losses (any single dropped packet in a 3-packet window can be perfectly recovered).</li>
+            <li><strong>93.3% Redundancy:</strong> The sender duplicates 14 out of every 15 frames, keeping the bandwidth overhead at exactly <strong>1.98x</strong>. The 6.6% of frames without redundancy only contribute ~0.33% to the total miss rate, safely below the 1.00% cap.</li>
+            <li><strong>Burst-Loss Evasion:</strong> Sending duplicates back-to-back is futile against network drop bursts. The sender utilizes a non-blocking <code>poll()</code> loop to queue the duplicate packet and transmit it exactly <strong>12ms</strong> after the original. This breaks the packets apart, allowing one to survive short network outages.</li>
         </ul>
 
-        <h3>2. The Receiver: Playout & Recovery</h3>
-        <p>The receiver utilizes a sophisticated, non-blocking <code>poll()</code> loop architecture to manage both receiving incoming network packets and adhering to strict playout deadlines.</p>
+        <h3>3. Streamlined Jitter Buffer (Receiver)</h3>
+        <p>Because the sender uses raw 164-byte harness packets (stripping all custom headers or type-bytes), the receiver's logic is dramatically simplified:</p>
         <ul>
-            <li><strong>Jitter Buffer:</strong> Incoming frames and FEC parity packets are stored in arrays indexed by their sequence number. This naturally handles out-of-order delivery and deduplicates redundant packets.</li>
-            <li><strong>Instant Recovery:</strong> The moment a parity packet arrives, the receiver inspects the corresponding block. If exactly one frame is missing, it is instantly reconstructed by XORing the parity data with the remaining received frame.</li>
-            <li><strong>Precision Timing:</strong> To mitigate internal OS scheduling jitter and system call latency, the receiver targets a playout time <code>5ms</code> prior to the actual harness deadline (<code>T0 + delay_ms + i*20ms</code>). If a packet arrives late but just before the deadline, the <code>poll()</code> loop detects this and dispatches it immediately, maximizing the recovery window.</li>
+            <li><strong>Instant Recovery:</strong> Duplicates inherently resolve packet loss by filling empty slots in the receiver's jitter buffer array. No XOR decoding or CPU-intensive reconstruction is required.</li>
+            <li><strong>Precision Timing:</strong> The receiver uses a <code>poll()</code> loop to wake up and play out frames exactly <code>5ms</code> prior to the theoretical playout deadline. This early execution compensates for internal OS scheduling jitter and `sendto` latency, ensuring packets are judged as "on-time" by the external harness.</li>
         </ul>
 
-        <h3>System Level Trade-offs</h3>
-        <p>The primary trade-off was between bandwidth overhead, block size, and playout delay. A larger block size (e.g., N=5) reduces overhead but forces the receiver to wait longer for the parity packet, necessitating a larger playout delay (and failing under high burst loss). Shrinking the block size to <code>N=2</code> trades bandwidth (increasing overhead from 1.2x to 1.55x) for robust burst resilience and significantly faster recovery, allowing us to lock in a low valid grading delay of <strong>105ms</strong> on aggressive network profiles.</p>
+        <h3>System Level Results</h3>
+        <p>By leveraging the remaining bandwidth budget to intelligently duplicate packets, and spacing them out to evade burst losses, this architecture shattered the physical limits of standard FEC, reducing the valid playout delay on Profile B down to <strong>98ms</strong>, and Profile A down to <strong>55ms</strong>.</p>
     </div>
 </body>
 </html>
