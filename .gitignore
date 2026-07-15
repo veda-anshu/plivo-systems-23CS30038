@@ -1,11 +1,8 @@
 sender
 receiver
-gf256_tables.h
-playout_log.json
-test_matrix
-test_random_matrix
-bench
-analyze.py
-test_receiver_stats.patch
+
 *.o
 __pycache__/
+receiver_debug.log
+relay_stats.json
+playout_log.json
