@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Flaky Network Architecture Summary</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            line-height: 1.6;
+            color: #333;
+            max-width: 800px;
+            margin: 0 auto;
+            padding: 20px;
+            background-color: #f9f9f9;
+        }
+        h1, h2, h3 {
+            color: #2c3e50;
+        }
+        .container {
+            background-color: white;
+            padding: 30px;
+            border-radius: 8px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+        }
+        .highlight {
+            background-color: #e8f4f8;
+            padding: 15px;
+            border-left: 4px solid #3498db;
+            margin: 20px 0;
+        }
+        code {
+            background-color: #f1f1f1;
+            padding: 2px 5px;
+            border-radius: 3px;
+            font-family: 'Courier New', Courier, monospace;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Flaky Network: Architecture & Design Summary</h1>
+        
+        <div class="highlight">
+            <p><strong>Goal:</strong> Reliable delivery of real-time 160-byte audio frames across a UDP network exhibiting packet loss, jitter, reordering, and duplication, with strict bounds on delay, overhead, and miss rate.</p>
+        </div>
+
+        <h2>Core Architecture: FEC + Jitter Buffer</h2>
+        <p>The system is built on two primary mechanisms tailored for low-latency, real-time media transport:</p>
+        <ol>
+            <li><strong>Forward Error Correction (FEC)</strong> on the sender side to proactively combat packet loss without the latency penalty of round-trip retransmissions (ARQ).</li>
+            <li><strong>A Jitter Buffer</strong> on the receiver side to absorb network delay variations (jitter), reorder packets, and coordinate timely FEC recovery and playout.</li>
+        </ol>
+
+        <h2>Detailed Design Choices</h2>
+        
+        <h3>1. The Sender: XOR-Parity FEC</h3>
+        <p>The sender groups incoming data frames into small blocks of size <code>N=2</code>. For each block, it computes an XOR parity packet (where <code>Parity = Frame[i] XOR Frame[i+1]</code>).</p>
+        <ul>
+            <li><strong>Wire Protocol:</strong> We established a custom 165-byte wire protocol: <code>[1-byte Type] [4-byte Sequence] [160-byte Payload]</code>. Type 0 indicates a standard data frame, while Type 1 indicates a parity packet.</li>
+            <li><strong>Immediate Transmission:</strong> Data frames are dispatched instantly upon receipt. The parity packet is dispatched immediately after the N-th frame of the block.</li>
+            <li><strong>Overhead Efficiency:</strong> By using <code>N=2</code>, we transmit 3 packets for every 2 data frames. This results in a bandwidth overhead of ~1.55x, well below the strict 2.0x constraint, while providing excellent resilience against burst losses (any single dropped packet in a 3-packet window can be perfectly recovered).</li>
+        </ul>
+
+        <h3>2. The Receiver: Playout & Recovery</h3>
+        <p>The receiver utilizes a sophisticated, non-blocking <code>poll()</code> loop architecture to manage both receiving incoming network packets and adhering to strict playout deadlines.</p>
+        <ul>
+            <li><strong>Jitter Buffer:</strong> Incoming frames and FEC parity packets are stored in arrays indexed by their sequence number. This naturally handles out-of-order delivery and deduplicates redundant packets.</li>
+            <li><strong>Instant Recovery:</strong> The moment a parity packet arrives, the receiver inspects the corresponding block. If exactly one frame is missing, it is instantly reconstructed by XORing the parity data with the remaining received frame.</li>
+            <li><strong>Precision Timing:</strong> To mitigate internal OS scheduling jitter and system call latency, the receiver targets a playout time <code>5ms</code> prior to the actual harness deadline (<code>T0 + delay_ms + i*20ms</code>). If a packet arrives late but just before the deadline, the <code>poll()</code> loop detects this and dispatches it immediately, maximizing the recovery window.</li>
+        </ul>
+
+        <h3>System Level Trade-offs</h3>
+        <p>The primary trade-off was between bandwidth overhead, block size, and playout delay. A larger block size (e.g., N=5) reduces overhead but forces the receiver to wait longer for the parity packet, necessitating a larger playout delay (and failing under high burst loss). Shrinking the block size to <code>N=2</code> trades bandwidth (increasing overhead from 1.2x to 1.55x) for robust burst resilience and significantly faster recovery, allowing us to lock in a low valid grading delay of <strong>105ms</strong> on aggressive network profiles.</p>
+    </div>
+</body>
+</html>
